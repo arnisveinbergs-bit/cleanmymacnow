@@ -284,7 +284,7 @@ input.cb:indeterminate::after{width:10px;height:0;border-left:0;transform:none}
 </svg>
 
 <header class="titlebar" id="titlebar">
-  <span class="tb-name">CleanMyMacNow</span>
+  <span class="tb-name">CleanMyMacNow <span id="ver" style="font-weight:400;opacity:.6"></span></span>
   <span class="sp"></span>
   <button class="btn btn-soft btn-sm" id="rescan" hidden><svg class="ic" style="width:15px;height:15px" aria-hidden="true"><use href="#i-refresh"/></svg>Pārbaudīt vēlreiz</button>
 </header>
@@ -563,6 +563,19 @@ function toast(kind, title, lines, sticky) {
 /* ============ команды ============ */
 // Vienlaikus palaižam ne vairāk par divām komandām: ja to ir vairāk, Claude lieko atsaka (EAGAIN),
 // un tad daļa meklēšanas klusi paliek tukša. Atteiktu komandu pēc brīža mēģinām vēlreiz.
+const VERSION = "5";
+const DIAG = [];                 // pēdējās meklēšanas komandas un to atbildes: nonāk failā ~/Library/Logs/CleanMyMacNow/scan.log
+function diag(cmd, r, ms) {
+  DIAG.push({ cmd: String(cmd).slice(0, 400), ok: r.ok, code: r.code, signal: r.signal, ms,
+    outLen: r.out.length, outHead: r.out.slice(0, 240), err: String(r.err || "").slice(0, 400) });
+}
+async function writeDiag(extra) {
+  try {
+    const dir = S.home + "/Library/Logs/CleanMyMacNow";
+    await desktop.fs.mkdir(dir, { recursive: true });
+    await desktop.fs.writeFile(dir + "/scan.log", JSON.stringify({ version: VERSION, when: new Date().toISOString(), ...extra, commands: DIAG }, null, 1), "utf8");
+  } catch {}
+}
 const SH_MAX = 2;
 let shBusy = 0;
 const shWait = [];
@@ -576,14 +589,19 @@ async function sh(cmd, timeout = 120000) {
   try {
     for (let attempt = 0; ; attempt++) {
       try {
+        const t0 = Date.now();
         const r = await desktop.childProcess.exec(cmd, { timeout });
-        return { ok: true, out: r?.stdout || "", err: r?.stderr || "", code: r?.code ?? null, signal: r?.signal || null };
+        const res = { ok: true, out: r?.stdout || "", err: r?.stderr || "", code: r?.code ?? null, signal: r?.signal || null };
+        diag(cmd, res, Date.now() - t0);
+        return res;
       } catch (e) {
         const msg = String(e?.message || e || "");
         if (/^(EAGAIN|EBUSY)/.test(msg) && attempt < 6) { await sleep(700 * (attempt + 1)); continue; }
         // ja komanda «nokrita», bet kaut ko izvadīja, ņemam to, kas ir
         const out = typeof e?.stdout === "string" ? e.stdout : "";
-        return { ok: !!out, out, err: String(e?.stderr || msg), code: -1, signal: null };
+        const res = { ok: !!out, out, err: String(e?.stderr || msg), code: -1, signal: null };
+        diag(cmd, res, 0);
+        return res;
       }
     }
   } finally { shFree(); }
@@ -618,7 +636,7 @@ const PRUNE = String.raw`\( -name '.?*' -o -iname '*.app' -o -iname '*.photoslib
 const FMT = String.raw`'%z%t%m%t%B%t%b%t%i%t%N%t//'`;
 const TOP = String.raw`LC_ALL=C /usr/bin/sort -rn | /usr/bin/head -n`;
 function findCmd(roots, test, limit, extra = "") {
-  return `cd ${q(S.home)} && /usr/bin/find ${roots} ${PRUNE} -o -type f ${test} -print0 2>/dev/null | /usr/bin/xargs -0 /usr/bin/stat -f ${FMT} 2>/dev/null ${extra}| ${TOP} ${limit}`;
+  return `cd ${q(S.home)} && /usr/bin/find ${roots} ${PRUNE} -o -type f ${test} -print0 | /usr/bin/xargs -0 /usr/bin/stat -f ${FMT} 2>/dev/null ${extra}| ${TOP} ${limit}`;
 }
 function parseRecs(out) {
   const res = [];
@@ -823,7 +841,7 @@ async function runScan() {
   paintChrome();
   try {
     refreshDisk();
-    S.blocked = []; S.blockedWhy = "";
+    S.blocked = []; S.blockedWhy = ""; DIAG.length = 0;
     const probeP = probeFolders().catch(() => {});
     const trashP = measureTrash();
     const half = Date.now() - 182.5 * 864e5;
@@ -877,6 +895,8 @@ async function runScan() {
 
     await cachesP; await probeP;
     await Promise.race([trashP, sleep(8000)]);
+    await writeDiag({ home: S.home, blocked: S.blocked, counts: Object.fromEntries(GROUPS.map((g) => [g.key, S.groups[g.key].items.length])),
+      errors: Object.fromEntries(GROUPS.map((g) => [g.key, !!S.groups[g.key].error])) });
     await sleep(650);
     S.scanned = true; S.scanning = false;
     $("steps").hidden = true; $("scan").hidden = false; $("home-hint").hidden = false;
@@ -1304,6 +1324,7 @@ async function boot() {
   if (!d?.fs) { landing(d, false); return; }
   desktop = d;
   document.body.classList.add("app");
+  $("ver").textContent = "v" + VERSION;
   try { if (ICON) desktop.app.dock.setIcon(ICON).catch(() => {}); } catch {}
   setupWindow();
   checkAccess();
