@@ -202,6 +202,11 @@ input.cb:indeterminate::after{width:10px;height:0;border-left:0;transform:none}
 .thinking{color:var(--muted);font-size:13.5px;display:flex;align-items:center;gap:9px}
 @keyframes fadein{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:none}}
 
+.blocked{background:var(--warn-bg);border-radius:18px;padding:18px 20px;display:flex;gap:14px;align-items:flex-start}
+.blocked .ic{color:var(--warn);margin-top:2px}
+.blocked .b-body{flex:1;min-width:0;display:flex;flex-direction:column;gap:6px;font-size:14px}
+.blocked .b-title{font-weight:650;font-size:15px}
+.blocked .b-why{font-size:12px;color:var(--muted);overflow-wrap:anywhere}
 .clean{padding:34px 20px 44px}
 .clean .badge{width:84px;height:84px;border-radius:50%;background:linear-gradient(135deg,var(--accent),var(--accent-2));color:var(--on-accent);display:grid;place-items:center;box-shadow:0 14px 40px rgba(20,184,166,.35)}
 .clean .badge .ic{width:38px;height:38px;stroke-width:2.2}
@@ -345,6 +350,7 @@ input.cb:indeterminate::after{width:10px;height:0;border-left:0;transform:none}
           <div class="cap" id="res-cap"></div>
         </div>
       </div>
+      <div class="blocked" id="blocked" hidden></div>
       <div id="groups" style="display:flex;flex-direction:column;gap:18px"></div>
       <div class="stack clean" id="clean" hidden>
         <div class="badge"><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg></div>
@@ -455,7 +461,7 @@ const GROUPS = [
 const S = {
   home: "", disk: null, trash: null, trashedBytes: 0,
   scanned: false, scanning: false, busy: false, view: "",
-  groups: {}, selected: new Set(), byId: new Map(), nextId: 1,
+  groups: {}, selected: new Set(), byId: new Map(), nextId: 1, blocked: [], blockedWhy: "",
 };
 for (const g of GROUPS) S.groups[g.key] = { items: [], error: false, expanded: false };
 const tilde = (p) => (S.home && (p === S.home || p.startsWith(S.home + "/")) ? "~" + p.slice(S.home.length) : p);
@@ -716,6 +722,22 @@ async function scanCaches() {
   return { error: failed(r) && !found.length, list: found };
 }
 
+// Vai macOS ļauj programmai ieskatīties mapēs? Ja neļauj, find klusi neko neatrod, un bez šīs pārbaudes
+// programma apgalvotu «viss tīrs», lai gan mapi nemaz nav redzējusi.
+const WATCHED = ["Downloads", "Desktop", "Documents", "Movies", "Music", "Pictures"];
+async function probeFolders() {
+  const cmd = `cd ${q(S.home)} && for d in ${WATCHED.join(" ")}; do if [ -d "$d" ]; then if e=$(/bin/ls "$d" 2>&1 >/dev/null); then echo "OK $d"; else echo "NO $d $e"; fi; fi; done`;
+  const r = await sh(cmd, 60000);
+  const blocked = []; let why = "";
+  for (const line of r.out.split("\n")) {
+    const m = line.match(/^NO (\S+)\s*(.*)$/);
+    if (m) { blocked.push(m[1]); if (!why && m[2]) why = m[2].slice(0, 160); }
+  }
+  S.blocked = blocked; S.blockedWhy = why;
+}
+const INST_ROOTS = ["Downloads", "Desktop", "Documents"];
+const blockedIn = (roots) => S.blocked.filter((d) => roots.includes(d));
+
 const EMPTY_SHA = "da39a3ee5e6b4b0d3255bfef95601890afd80709";
 const copyish = (n) => /\(\d+\)(\.[^.]+)?$|[ _-](kopija|копия|copy)( ?\d+)?(\.[^.]+)?$|^(kopija|копия|copy of) /i.test(n);
 async function scanDupes(onDetail) {
@@ -801,6 +823,8 @@ async function runScan() {
   paintChrome();
   try {
     refreshDisk();
+    S.blocked = []; S.blockedWhy = "";
+    const probeP = probeFolders().catch(() => {});
     const trashP = measureTrash();
     const half = Date.now() - 182.5 * 864e5;
 
@@ -851,7 +875,7 @@ async function runScan() {
     });
     stepDone("large", sum(largeList), large.error);
 
-    await cachesP;
+    await cachesP; await probeP;
     await Promise.race([trashP, sleep(8000)]);
     await sleep(650);
     S.scanned = true; S.scanning = false;
@@ -890,7 +914,16 @@ function renderHero() {
 function renderResults() {
   renderHero();
   const host = $("groups"); host.textContent = "";
-  const anything = GROUPS.some((g) => S.groups[g.key].items.length || S.groups[g.key].error);
+  const bl = $("blocked"); bl.textContent = ""; bl.hidden = !S.blocked.length;
+  if (S.blocked.length) {
+    const body = h("div", { class: "b-body" },
+      h("div", { class: "b-title", text: "macOS neļauj programmai ieskatīties mapēs: " + S.blocked.join(", ") }),
+      h("div", { text: "Tāpēc tajās netika meklēti instalētāji, kopijas un lielie faili. Atveriet System Settings → Privacy & Security → Full Disk Access (vai Files and Folders), ieslēdziet tur CleanMyMacNow vai Claude un pēc tam nospiediet „Pārbaudīt vēlreiz”." }),
+      h("div", null, h("button", { class: "btn btn-soft btn-sm", onclick: openPrivacy, text: "Atvērt iestatījumus" })));
+    if (S.blockedWhy) body.append(h("div", { class: "b-why", text: S.blockedWhy }));
+    bl.append(icon("warn"), body);
+  }
+  const anything = S.blocked.length > 0 || GROUPS.some((g) => S.groups[g.key].items.length || S.groups[g.key].error);
   $("clean").hidden = anything; host.hidden = !anything;
   if (anything) for (const g of GROUPS) {
     const card = h("section", { class: "group", id: "g-" + g.key });
@@ -918,6 +951,11 @@ function renderGroup(g, card) {
   } else st.allCb = null;
   card.append(head);
   if (!st.items.length) {
+    const unseen = g.key === "installers" ? blockedIn(INST_ROOTS) : g.key === "dupes" || g.key === "large" ? S.blocked : [];
+    if (!st.error && unseen.length) {
+      card.append(h("div", { class: "g-empty err" }, icon("warn"), "Nav pārbaudīts: macOS neļauj lasīt mapes " + unseen.join(", ") + "."));
+      return;
+    }
     card.append(st.error
       ? h("div", { class: "g-empty err" }, icon("warn"), "Šo daļu neizdevās pārbaudīt. Nospiediet „Pārbaudīt vēlreiz”." + (st.why ? " (" + st.why + ")" : ""))
       : h("div", { class: "g-empty" }, icon("check"), "Šeit viss tīrs"));
@@ -976,6 +1014,10 @@ function updateBar() {
   if (!items.length) { sel.textContent = "Nekas nav atlasīts"; sel.className = "sel none"; }
   else { sel.textContent = `Atlasīts: ${items.length} · ${fmtSize(sum(items))}`; sel.className = "sel"; }
   $("trash").disabled = !items.length || S.busy;
+}
+async function openPrivacy() {
+  try { await desktop.childProcess.exec("/usr/bin/open 'x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles'", { timeout: 15000 }); }
+  catch { toast("warn", "Neizdevās atvērt iestatījumus. Atveriet System Settings → Privacy & Security paši."); }
 }
 async function reveal(it) {
   try { await desktop.shell.showItemInFolder(it.path); }
