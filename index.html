@@ -461,7 +461,7 @@ const GROUPS = [
 const S = {
   home: "", disk: null, trash: null, trashedBytes: 0,
   scanned: false, scanning: false, busy: false, view: "",
-  groups: {}, selected: new Set(), byId: new Map(), nextId: 1, blocked: [], blockedWhy: "",
+  groups: {}, selected: new Set(), byId: new Map(), nextId: 1, blocked: [], blockedWhy: "", viaFs: [],
 };
 for (const g of GROUPS) S.groups[g.key] = { items: [], error: false, expanded: false };
 const tilde = (p) => (S.home && (p === S.home || p.startsWith(S.home + "/")) ? "~" + p.slice(S.home.length) : p);
@@ -563,7 +563,7 @@ function toast(kind, title, lines, sticky) {
 /* ============ команды ============ */
 // Vienlaikus palaižam ne vairāk par divām komandām: ja to ir vairāk, Claude lieko atsaka (EAGAIN),
 // un tad daļa meklēšanas klusi paliek tukša. Atteiktu komandu pēc brīža mēģinām vēlreiz.
-const VERSION = "5";
+const VERSION = "6";
 const DIAG = [];                 // pēdējās meklēšanas komandas un to atbildes: nonāk failā ~/Library/Logs/CleanMyMacNow/scan.log
 function diag(cmd, r, ms) {
   DIAG.push({ cmd: String(cmd).slice(0, 400), ok: r.ok, code: r.code, signal: r.signal, ms,
@@ -756,13 +756,68 @@ async function probeFolders() {
 const INST_ROOTS = ["Downloads", "Desktop", "Documents"];
 const blockedIn = (roots) => S.blocked.filter((d) => roots.includes(d));
 
+// Rezerves ceļš: ja komandām (find, ls) macOS mapi neatver, bet pati programma to var nolasīt,
+// mapi pārstaigājam ar desktop.fs. Tas ir lēnāks, tāpēc tikai slēgtajām mapēm.
+const SKIP_DIR = /\.(app|photoslibrary|musiclibrary|tvlibrary|fcpbundle|imovielibrary|band|lrlibrary|lrdata|cocatalog|aplibrary)$/i;
+async function fsReadable(dirs) {
+  const ok = [];
+  for (const d of dirs) {
+    try { await desktop.fs.readdir(S.home + "/" + d); ok.push(d); DIAG.push({ cmd: "fs.readdir ~/" + d, ok: true }); }
+    catch (e) { DIAG.push({ cmd: "fs.readdir ~/" + d, ok: false, err: String(e?.message || e).slice(0, 200) }); }
+  }
+  return ok;
+}
+async function fsWalk(dirs, onCount) {
+  const out = []; const queue = dirs.map((d) => S.home + "/" + d); let seen = 0;
+  const doDir = async (dir) => {
+    const entries = await desktop.fs.readdir(dir);
+    const files = [];
+    for (const e of entries) {
+      if (!e?.name || e.name.startsWith(".") || e.isSymbolicLink) continue;
+      const full = dir + "/" + e.name;
+      if (e.isDirectory) { if (!SKIP_DIR.test(e.name)) queue.push(full); }
+      else if (e.isFile) files.push(full);
+    }
+    await pool(files, 12, async (f) => {
+      const st = await desktop.fs.stat(f);
+      if (st?.isFile) out.push({ size: st.size, mtime: st.mtimeMs || 0, birth: st.birthtimeMs || 0, inode: "fs:" + f, path: f, viaFs: true });
+    });
+    seen += files.length; onCount?.(seen);
+  };
+  await new Promise((done) => {
+    let active = 0;
+    const next = () => {
+      while (active < 6 && queue.length) { active++; doDir(queue.shift()).catch(() => {}).finally(() => { active--; next(); }); }
+      if (!active && !queue.length) done();
+    };
+    next();
+  });
+  DIAG.push({ cmd: "fs.walk " + dirs.join(" "), ok: true, files: out.length });
+  return out;
+}
+const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+async function fsHash(f) {
+  if (f.size > 400e6) return null;                 // tik lielu failu atmiņā nelasām; to par kopiju nesaucam
+  try {
+    const data = await desktop.fs.readFile(f.path);
+    if (globalThis.crypto?.subtle) return hex(await crypto.subtle.digest("SHA-1", data));
+    let a = 0x811c9dc5, b = 0x01000193;             // ja SHA nav pieejams: divas neatkarīgas kontrolsummas pār visu failu
+    for (let i = 0; i < data.length; i++) { a = Math.imul(a ^ data[i], 0x01000193); b = (Math.imul(b, 31) + data[i]) | 0; }
+    return "x" + (a >>> 0).toString(16) + (b >>> 0).toString(16) + data.length.toString(16);
+  }
+  catch { return null; }
+}
+const INST_RE = /\.(dmg|pkg|mpkg|iso|xip)$/i;
+
 const EMPTY_SHA = "da39a3ee5e6b4b0d3255bfef95601890afd80709";
 const copyish = (n) => /\(\d+\)(\.[^.]+)?$|[ _-](kopija|копия|copy)( ?\d+)?(\.[^.]+)?$|^(kopija|копия|copy of) /i.test(n);
-async function scanDupes(onDetail) {
+async function scanDupes(onDetail, extraP) {
   const awk = String.raw`| LC_ALL=C /usr/bin/awk -F'\t' '{c[$1]++; l[NR]=$0; s[NR]=$1} END{for(i=1;i<=NR;i++) if(c[s[i]]>1) print l[i]}' `;
   const { error, recs, why } = await findRecs(
-    findCmd("./Downloads ./Desktop ./Documents ./Movies ./Music ./Pictures", "-size +19999999c", 600, awk), 300000);
+    findCmd("./Downloads ./Desktop ./Documents ./Movies ./Music ./Pictures", "-size +19999999c", 600, S.viaFs.length ? "" : awk), 300000);
   if (error) return { error: true, sets: [], why };
+  const extra = (await extraP) || [];
+  recs.push(...extra.filter((f) => f.size >= 20e6));
   // 1. тот же размер
   const bySize = new Map();
   const seenInode = new Set();
@@ -776,9 +831,12 @@ async function scanDupes(onDetail) {
   if (!cand.length) return { error: false, sets: [] };
   // 2. быстрая сверка: начало и конец файла
   const batches = [];
-  for (let i = 0; i < cand.length; i += 20) batches.push(cand.slice(i, i + 20));
+  const viaSh = cand.filter((f) => !f.viaFs), viaFs = cand.filter((f) => f.viaFs);
+  for (let i = 0; i < viaSh.length; i += 20) batches.push(viaSh.slice(i, i + 20));
+  for (const f of viaFs) batches.push([f]);
   let n1 = 0;
   await pool(batches, 3, async (b) => {
+    if (b[0].viaFs) { for (const f of b) { f.h1 = f.h2 = await fsHash(f); n1++; onDetail?.(`salīdzinu ${Math.min(n1, cand.length)} no ${cand.length}`); } return; }
     const cmd = b.map((f) => `( /usr/bin/head -c 1048576 ${q(f.path)}; /usr/bin/tail -c 1048576 ${q(f.path)} ) 2>/dev/null | /usr/bin/shasum`).join("; ");
     const r = await sh(cmd, 180000);
     const hs = [...r.out.matchAll(/^([0-9a-f]{40})\b/gm)].map((m) => m[1]);
@@ -796,6 +854,7 @@ async function scanDupes(onDetail) {
   for (const g of sets) { const need = g[0].size * g.length; if (need > budget) continue; budget -= need; todo.push(...g); }
   let n2 = 0;
   await pool(todo, 3, async (f) => {
+    if (f.viaFs) { n2++; return; }
     const r = await sh(`/usr/bin/shasum < ${q(f.path)} 2>/dev/null || echo FAIL`, Math.min(900000, 60000 + f.size / 15e3));
     const m = r.out.match(/^([0-9a-f]{40})\b/m);
     f.h2 = m && m[1] !== EMPTY_SHA ? m[1] : null;
@@ -841,8 +900,16 @@ async function runScan() {
   paintChrome();
   try {
     refreshDisk();
-    S.blocked = []; S.blockedWhy = ""; DIAG.length = 0;
-    const probeP = probeFolders().catch(() => {});
+    S.blocked = []; S.blockedWhy = ""; S.viaFs = []; DIAG.length = 0;
+    await probeFolders().catch(() => {});
+    const probeP = Promise.resolve();
+    if (S.blocked.length) {
+      S.viaFs = await fsReadable(S.blocked).catch(() => []);
+      S.blocked = S.blocked.filter((d) => !S.viaFs.includes(d));
+    }
+    const walkP = S.viaFs.length
+      ? fsWalk(S.viaFs, (n) => { const t = `pārskatīti ${n.toLocaleString("lv-LV")} faili`; stepDetail("installers", t); stepDetail("large", t); }).catch(() => [])
+      : Promise.resolve([]);
     const trashP = measureTrash();
     const half = Date.now() - 182.5 * 864e5;
 
@@ -855,7 +922,7 @@ async function runScan() {
       String.raw`\( -iname '*.dmg' -o -iname '*.pkg' -o -iname '*.mpkg' -o -iname '*.iso' -o -iname '*.xip' \)`, 400), 240000)
       .catch(() => ({ error: true, recs: [] }));
     const largeRawP = findRecs(findCmd(".", "-size +499999999c", 400), 300000).catch(() => ({ error: true, recs: [] }));
-    const dupP = scanDupes((t) => stepDetail("dupes", t)).catch(() => ({ error: true, sets: [] }));
+    const dupP = scanDupes((t) => stepDetail("dupes", t), walkP).catch(() => ({ error: true, sets: [] }));
 
     // копии: каждый файл попадает только в одну группу, копии идут первыми
     const dup = await dupP;
@@ -875,6 +942,9 @@ async function runScan() {
 
     // установщики
     const inst = await instRawP;
+    const walked = await walkP;
+    inst.recs.push(...walked.filter((f) => INST_RE.test(f.path) && INST_ROOTS.some((d) => f.path.startsWith(S.home + "/" + d + "/"))));
+    inst.recs.sort((a, b) => b.size - a.size);
     const instList = inst.recs.filter((f) => !inDupes.has(f.path));
     const inInst = new Set(instList.map((f) => f.path));
     S.groups.installers.error = inst.error; S.groups.installers.why = inst.why;
@@ -884,6 +954,8 @@ async function runScan() {
 
     // большие файлы: сумму показываем, когда готовы установщики и копии
     const large = await largeRawP;
+    large.recs.push(...walked.filter((f) => f.size >= 5e8));
+    large.recs.sort((a, b) => b.size - a.size);
     const largeList = large.recs.filter((f) => !inDupes.has(f.path) && !inInst.has(f.path)).slice(0, 100);
     S.groups.large.error = large.error; S.groups.large.why = large.why;
     S.groups.large.items = largeList.map((f) => {
@@ -895,7 +967,7 @@ async function runScan() {
 
     await cachesP; await probeP;
     await Promise.race([trashP, sleep(8000)]);
-    await writeDiag({ home: S.home, blocked: S.blocked, counts: Object.fromEntries(GROUPS.map((g) => [g.key, S.groups[g.key].items.length])),
+    await writeDiag({ home: S.home, blocked: S.blocked, viaFs: S.viaFs, counts: Object.fromEntries(GROUPS.map((g) => [g.key, S.groups[g.key].items.length])),
       errors: Object.fromEntries(GROUPS.map((g) => [g.key, !!S.groups[g.key].error])) });
     await sleep(650);
     S.scanned = true; S.scanning = false;
