@@ -555,15 +555,32 @@ function toast(kind, title, lines, sticky) {
 }
 
 /* ============ команды ============ */
+// Vienlaikus palaižam ne vairāk par divām komandām: ja to ir vairāk, Claude lieko atsaka (EAGAIN),
+// un tad daļa meklēšanas klusi paliek tukša. Atteiktu komandu pēc brīža mēģinām vēlreiz.
+const SH_MAX = 2;
+let shBusy = 0;
+const shWait = [];
+async function shSlot() {
+  if (shBusy >= SH_MAX) await new Promise((r) => shWait.push(r));
+  shBusy++;
+}
+function shFree() { shBusy--; const next = shWait.shift(); if (next) next(); }
 async function sh(cmd, timeout = 120000) {
+  await shSlot();
   try {
-    const r = await desktop.childProcess.exec(cmd, { timeout });
-    return { ok: true, out: r?.stdout || "", err: r?.stderr || "", code: r?.code ?? null, signal: r?.signal || null };
-  } catch (e) {
-    // если команда «упала», но что-то вывела, берём то, что есть
-    const out = typeof e?.stdout === "string" ? e.stdout : "";
-    return { ok: !!out, out, err: String(e?.stderr || e?.message || e || ""), code: -1, signal: null };
-  }
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const r = await desktop.childProcess.exec(cmd, { timeout });
+        return { ok: true, out: r?.stdout || "", err: r?.stderr || "", code: r?.code ?? null, signal: r?.signal || null };
+      } catch (e) {
+        const msg = String(e?.message || e || "");
+        if (/^(EAGAIN|EBUSY)/.test(msg) && attempt < 6) { await sleep(700 * (attempt + 1)); continue; }
+        // ja komanda «nokrita», bet kaut ko izvadīja, ņemam to, kas ir
+        const out = typeof e?.stdout === "string" ? e.stdout : "";
+        return { ok: !!out, out, err: String(e?.stderr || msg), code: -1, signal: null };
+      }
+    }
+  } finally { shFree(); }
 }
 const failed = (r) => !r.ok || (!!r.signal && !r.out.trim());
 
@@ -610,7 +627,7 @@ function parseRecs(out) {
 }
 async function findRecs(cmd, timeout) {
   const r = await sh(cmd, timeout);
-  if (failed(r)) return { error: true, recs: [] };
+  if (failed(r)) return { error: true, recs: [], why: String(r.err || (r.signal ? "signal " + r.signal : "")).trim().slice(0, 140) };
   return { error: false, recs: parseRecs(r.out) };
 }
 async function pool(list, n, fn) {
@@ -695,7 +712,7 @@ async function scanCaches() {
     found.push({ group: "caches", kind: "logs", path: logs, name: "Programmu žurnāli", sub: null, size: +lm[1] * 1024, isDir: true, mtime: 0,
       hint: "Žurnāli: ieraksti par programmu darbu, vajadzīgi tikai problēmu meklēšanai" });
   }
-  await pool(found, 8, async (f) => { const st = await desktop.fs.stat(f.path); f.mtime = st?.mtimeMs || 0; });
+  await pool(found, 4, async (f) => { const st = await desktop.fs.stat(f.path); f.mtime = st?.mtimeMs || 0; });
   return { error: failed(r) && !found.length, list: found };
 }
 
@@ -703,9 +720,9 @@ const EMPTY_SHA = "da39a3ee5e6b4b0d3255bfef95601890afd80709";
 const copyish = (n) => /\(\d+\)(\.[^.]+)?$|[ _-](kopija|копия|copy)( ?\d+)?(\.[^.]+)?$|^(kopija|копия|copy of) /i.test(n);
 async function scanDupes(onDetail) {
   const awk = String.raw`| LC_ALL=C /usr/bin/awk -F'\t' '{c[$1]++; l[NR]=$0; s[NR]=$1} END{for(i=1;i<=NR;i++) if(c[s[i]]>1) print l[i]}' `;
-  const { error, recs } = await findRecs(
+  const { error, recs, why } = await findRecs(
     findCmd("./Downloads ./Desktop ./Documents ./Movies ./Music ./Pictures", "-size +19999999c", 600, awk), 300000);
-  if (error) return { error: true, sets: [] };
+  if (error) return { error: true, sets: [], why };
   // 1. тот же размер
   const bySize = new Map();
   const seenInode = new Set();
@@ -811,14 +828,14 @@ async function runScan() {
           hint: i === 0 ? `Oriģināls. Atrastas kopijas: ${g.length - 1}` : `Faila „${baseName(orig.path)}” kopija mapē ${tilde(dirName(orig.path))}` }));
       });
     });
-    S.groups.dupes.items = dupItems; S.groups.dupes.error = dup.error;
+    S.groups.dupes.items = dupItems; S.groups.dupes.error = dup.error; S.groups.dupes.why = dup.why;
     stepDone("dupes", sum(dupItems.filter((x) => !x.original)), dup.error);
 
     // установщики
     const inst = await instRawP;
     const instList = inst.recs.filter((f) => !inDupes.has(f.path));
     const inInst = new Set(instList.map((f) => f.path));
-    S.groups.installers.error = inst.error;
+    S.groups.installers.error = inst.error; S.groups.installers.why = inst.why;
     S.groups.installers.items = instList.map((f) => newItem({ group: "installers", kind: "installer", path: f.path, name: baseName(f.path),
       size: f.size, mtime: f.mtime, hint: "Instalētājs: pēc instalēšanas vairs nav vajadzīgs" }));
     stepDone("installers", sum(instList), inst.error);
@@ -826,7 +843,7 @@ async function runScan() {
     // большие файлы: сумму показываем, когда готовы установщики и копии
     const large = await largeRawP;
     const largeList = large.recs.filter((f) => !inDupes.has(f.path) && !inInst.has(f.path)).slice(0, 100);
-    S.groups.large.error = large.error;
+    S.groups.large.error = large.error; S.groups.large.why = large.why;
     S.groups.large.items = largeList.map((f) => {
       const old = f.mtime > 0 && f.mtime < half;
       return newItem({ group: "large", kind: "large", path: f.path, name: baseName(f.path), size: f.size, mtime: f.mtime, old,
@@ -902,7 +919,7 @@ function renderGroup(g, card) {
   card.append(head);
   if (!st.items.length) {
     card.append(st.error
-      ? h("div", { class: "g-empty err" }, icon("warn"), "Šo daļu neizdevās pārbaudīt. Nospiediet „Pārbaudīt vēlreiz”.")
+      ? h("div", { class: "g-empty err" }, icon("warn"), "Šo daļu neizdevās pārbaudīt. Nospiediet „Pārbaudīt vēlreiz”." + (st.why ? " (" + st.why + ")" : ""))
       : h("div", { class: "g-empty" }, icon("check"), "Šeit viss tīrs"));
     return;
   }
